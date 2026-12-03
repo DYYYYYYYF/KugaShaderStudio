@@ -1,0 +1,5 @@
+适用于 .NET Framework MSBuild 版本 17.14.60+43b635718
+
+  App.cpp
+  kuga_shader_studio.vcxproj -> D:\dongyf\Kuga\build\bin\Release\kuga_shader_studio.exe
+  复制 shaders 到输出目录

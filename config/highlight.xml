@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Kuga Shader Studio 语法高亮配置
+     修改后可用菜单「编辑 / 重新加载高亮配置」立即生效，无需重启。
+     每种风格：name 为固定名称，color 为 #RRGGBB，bold 为 true / false，
+     <word> 里的文本即该风格的关键字（大小写不敏感）。 -->
+<highlight>
+  <style name="keyword" color="#C792EA" bold="true">
+    <word>void</word><word>bool</word><word>int</word><word>uint</word><word>float</word><word>double</word>
+    <word>if</word><word>else</word><word>for</word><word>while</word><word>do</word>
+    <word>break</word><word>continue</word><word>return</word><word>discard</word>
+    <word>switch</word><word>case</word><word>default</word><word>struct</word><word>typedef</word>
+    <word>uniform</word><word>buffer</word><word>shared</word><word>coherent</word><word>restrict</word>
+    <word>readonly</word><word>writeonly</word><word>volatile</word><word>layout</word>
+    <word>location</word><word>binding</word><word>set</word><word>offset</word><word>align</word>
+    <word>push_constant</word><word>constant_id</word><word>flat</word><word>smooth</word>
+    <word>noperspective</word><word>centroid</word><word>sample</word><word>invariant</word><word>precise</word>
+    <word>highp</word><word>mediump</word><word>lowp</word><word>precision</word>
+    <word>in</word><word>out</word><word>inout</word><word>const</word><word>static</word>
+    <word>attribute</word><word>varying</word><word>extern</word><word>inline</word><word>namespace</word>
+    <word>cbuffer</word><word>tbuffer</word><word>register</word><word>packoffset</word>
+    <word>sampler</word><word>state</word><word>technique</word><word>pass</word>
+    <word>compile</word><word>shader</word><word>numthreads</word><word>groupshared</word>
+    <word>linear</word><word>nointerpolation</word><word>noperspective</word>
+    <word>point</word><word>line</word><word>triangle</word><word>lineadj</word><word>triangleadj</word>
+    <word>return</word>
+  </style>
+  <style name="type" color="#82AAFF" bold="false">
+    <word>vec2</word><word>vec3</word><word>vec4</word><word>dvec2</word><word>dvec3</word><word>dvec4</word>
+    <word>ivec2</word><word>ivec3</word><word>ivec4</word><word>uvec2</word><word>uvec3</word><word>uvec4</word>
+    <word>bvec2</word><word>bvec3</word><word>bvec4</word>
+    <word>mat2</word><word>mat3</word><word>mat4</word>
+    <word>mat2x2</word><word>mat2x3</word><word>mat2x4</word><word>mat3x2</word><word>mat3x3</word><word>mat3x4</word>
+    <word>mat4x2</word><word>mat4x3</word><word>mat4x4</word>
+    <word>dmat2</word><word>dmat3</word><word>dmat4</word>
+    <word>sampler1D</word><word>sampler2D</word><word>sampler3D</word><word>samplerCube</word>
+    <word>sampler2DArray</word><word>sampler2DShadow</word><word>samplerCubeShadow</word>
+    <word>isampler2D</word><word>usampler2D</word><word>sampler2DMS</word>
+    <word>image2D</word><word>imageCube</word><word>texture2D</word><word>textureCube</word>
+    <word>float2</word><word>float3</word><word>float4</word>
+    <word>int2</word><word>int3</word><word>int4</word>
+    <word>uint2</word><word>uint3</word><word>uint4</word>
+    <word>bool2</word><word>bool3</word><word>bool4</word>
+    <word>half</word><word>float2x2</word><word>float3x3</word><word>float4x4</word>
+    <word>matrix</word><word>vector</word>
+  </style>
+  <style name="number" color="#F78C6C" bold="false"/>
+  <style name="comment" color="#7F848E" bold="false"/>
+  <style name="string" color="#C3E88D" bold="false"/>
+  <style name="preprocessor" color="#FFCB6B" bold="false"/>
+</highlight>
