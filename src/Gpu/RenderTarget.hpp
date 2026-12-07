@@ -52,6 +52,13 @@ namespace vk::engine
         // 返回 false 表示本帧因窗口尺寸变化被跳过（已自动重建交换链）。
         bool renderFrame(const RecordCallback& recordCallback, const vk::ClearValue& clearValue);
 
+        // 带「renderPass 外」回调的版本：preRecordCallback 在 vkCmdBeginRenderPass 之前录制。
+        // Vulkan 规定 vkCmdDispatch 不能出现在 renderPass 内部（VUID-vkCmdDispatch-renderpass），
+        // 所以 compute 的 dispatch 必须走这里，绘制仍留在 recordCallback 里。
+        bool renderFrame(const RecordCallback& preRecordCallback,
+                         const RecordCallback& recordCallback,
+                         const vk::ClearValue& clearValue);
+
         void waitIdle() const;
 
     private:

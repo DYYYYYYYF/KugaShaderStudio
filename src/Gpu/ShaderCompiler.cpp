@@ -84,6 +84,9 @@ namespace vk::engine
         case ShaderStage::Geometry:
             return "geometry";
         case ShaderStage::Fragment:
+            return "fragment";
+        case ShaderStage::Compute:
+            return "compute";
         default:
             return "fragment";
         }
@@ -141,6 +144,16 @@ namespace vk::engine
         const bool isVertex = stem.find(L".vert.") != std::wstring::npos ||
                               stem.find(L"vert") != std::wstring::npos;
 
+        // 计算阶段：<名字>.comp.glsl / <名字>.comp.hlsl
+        // 判断必须排在顶点 / 片段之前：comp 文件名里常带 "vertex"、"fragment" 之类字样
+        const bool isCompute = stem.find(L".comp.") != std::wstring::npos ||
+                               stem.find(L".compute.") != std::wstring::npos;
+
+        if (isCompute)
+        {
+            return ShaderStage::Compute;
+        }
+
         if (isGeometry)
         {
             return ShaderStage::Geometry;
@@ -196,6 +209,11 @@ namespace vk::engine
             {
                 stageArgument = L"geom";
             }
+            else if (stage == ShaderStage::Compute)
+            {
+                // .comp.glsl 走 compute 阶段，glslc 自动推断 local_size
+                stageArgument = L"comp";
+            }
             commandLine = quote(m_glslcPath) + L" -fshader-stage=" + stageArgument +
                           L" " + quote(sourcePath) + L" -o " + quote(outputSpirvPath);
         }
@@ -215,6 +233,11 @@ namespace vk::engine
             else if (stage == ShaderStage::Geometry)
             {
                 profile = L"gs_6_0";
+            }
+            else if (stage == ShaderStage::Compute)
+            {
+                // dxc 生成 SPIR-V 时必须给 SPIR-V 目标环境，否则 Vulkan 侧会报版本不匹配
+                profile = L"cs_6_0";
             }
             commandLine = quote(m_dxcPath) + L" -T " + profile +
                           L" -E main -spirv -fspv-target-env=vulkan1.2" +

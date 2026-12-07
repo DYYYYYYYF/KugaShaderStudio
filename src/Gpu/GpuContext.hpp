@@ -35,6 +35,12 @@ namespace vk::engine
 
         void destroy();
 
+        // 校验层（VK_LAYER_KHRONOS_validation）是否真的启用：日志与验收文档以此为准。
+        bool validationEnabled() const { return m_validationEnabled; }
+
+        // base.geom.glsl 需要几何着色器特性：设备创建时请求成功才允许把 geom 阶段挂到预览管线上。
+        bool geometryShaderSupported() const { return m_geometryShaderSupported; }
+
         vk::Instance instance() const { return m_instance; }
         vk::PhysicalDevice physicalDevice() const { return m_physicalDevice; }
         vk::Device device() const { return m_device; }
@@ -71,7 +77,15 @@ namespace vk::engine
         void pickPhysicalDevice(vk::SurfaceKHR probeSurface);
         bool supportsRequiredExtensions(vk::PhysicalDevice physicalDevice) const;
 
+        // 校验层附属资源：debug utils messenger 必须在 instance 销毁前显式销毁。
+        void setupValidation(std::vector<const char*>& extensionNames,
+                             std::vector<const char*>& layerNames) const;
+        void createDebugMessenger();
+
         vk::Instance m_instance;
+        vk::DebugUtilsMessengerEXT m_debugMessenger;
+        mutable bool m_validationEnabled = false;
+        bool m_geometryShaderSupported = false;
         vk::PhysicalDevice m_physicalDevice;
         vk::Device m_device;
         vk::Queue m_graphicsQueue;

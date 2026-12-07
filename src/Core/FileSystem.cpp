@@ -146,15 +146,24 @@ namespace vk::engine
 
     Path resolveShaderRoot()
     {
-        std::vector<Path> candidates;
-        candidates.push_back(std::filesystem::current_path() / L"shaders");
-        candidates.push_back(executableDirectory() / L"shaders");
-
         const Path exe = executableDirectory();
+
+        std::vector<Path> candidates;
+
+        // 开发态优先源码工程根的 shaders：exe 同级那份是 POST_BUILD 复制的快照，
+        // 改它不会同步回源码；改源码目录才能一边编辑一边热更新。
+        if (!exe.empty())
+        {
+            candidates.push_back(exe / L".." / L".." / L".." / L"shaders");
+        }
+
+        candidates.push_back(std::filesystem::current_path() / L"shaders");
+        candidates.push_back(exe / L"shaders");
+
         if (!exe.empty() && exe.has_parent_path())
         {
             candidates.push_back(exe.parent_path() / L"shaders");
-            if (executableDirectory().parent_path().has_parent_path())
+            if (exe.parent_path().has_parent_path())
             {
                 candidates.push_back(exe.parent_path().parent_path() / L"shaders");
             }
@@ -166,7 +175,14 @@ namespace vk::engine
         {
             std::error_code code;
             const Path normalized = std::filesystem::weakly_canonical(candidate, code);
-            if (!code && std::filesystem::is_directory(normalized))
+            if (code || !std::filesystem::is_directory(normalized))
+            {
+                continue;
+            }
+
+            // 必须是真正的 shader 根（含 glsl 子目录），避免命中同名的无关目录
+            const Path languageRoot = normalized / L"glsl";
+            if (std::filesystem::is_directory(languageRoot, code) && !code)
             {
                 return normalized;
             }

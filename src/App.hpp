@@ -58,6 +58,17 @@ namespace vk::engine
         kMenuPanelToggle = 40704,
         kMenuPanelHidden = 40705,
 
+        // Compute 学习示例（互斥单选）：阶段一只接图像处理，粒子火焰 / 流体模拟先占位
+        kMenuComputeImage = 40801,
+        kMenuComputeParticles = 40802,
+        kMenuComputeFluid = 40803,
+        kMenuComputeDisable = 40804,
+
+        // 图像处理的三种滤波（子菜单，互斥）：对应着色器里的 mode 0 / 1 / 2
+        kMenuComputeFilterGray = 40811,
+        kMenuComputeFilterSobel = 40812,
+        kMenuComputeFilterGaussian = 40813,
+
         kMenuHelpAbout = 40301
     };
 
@@ -134,6 +145,14 @@ namespace vk::engine
         void onModelReset();
         void onReloadLighting();
 
+        // ---- Compute 学习示例 ---------------------------------------------
+        // 菜单「Compute」：图像处理 / 粒子火焰 / 流体模拟 / 禁用 Compute
+        void onComputeExampleChanged(PreviewPanel::ComputeExample example);
+        // 图像处理的滤波三选一（灰度 / Sobel / 高斯）
+        void onComputeFilterChanged(ComputeImageFilter::Mode mode);
+        // 切换后把资源状态、菜单勾选、状态栏统一刷新
+        void refreshComputeState(const char* reason);
+
         // ---- 属性面板（材质 / 光照 / 模型，互斥）---------------------------
         void onInspectorModeChanged(InspectorMode mode);
         void onInspectorToggle();
@@ -161,6 +180,12 @@ namespace vk::engine
         void endPreviewDrag();
         void zoomPreviewBy(int wheelDelta);
 
+        // 同一个子窗口既要转相机，也要在 Compute 流体模式下注入染料：
+        // 由这里按当前模式分派，hostWidth / hostHeight 是预览子窗口的客户区尺寸。
+        void pointerDown(int hostWidth, int hostHeight, int x, int y);
+        void pointerMove(int hostWidth, int hostHeight, int x, int y);
+        void pointerUp();
+
     private:
 
         // 返回是否真的读到了（或新建了）配置文件；reportToStatus 决定要不要刷状态栏
@@ -176,6 +201,10 @@ namespace vk::engine
         static std::wstring stemOf(const Path& filePath);
 
         bool compileActiveShaderSet();
+        // 编译 compute 示例用到的着色器：全屏显示的 display.vert/frag、
+        // 以及当前 Compute 示例的 .comp（stage 由 ShaderCompiler 自己识别）。
+        // 与图形管线互不依赖：失败时保留旧的 compute 管线继续跑。
+        bool compileComputeShaderSet();
         void processShaderChanges();
         void reportFailure(const std::string& message);
         std::string describeActivePair() const;
@@ -237,8 +266,21 @@ namespace vk::engine
         float m_splitRatio = 0.55f;
         bool m_dragging = false;
 
+        // 流体注入：左键在预览区按下并拖动时，把归一化坐标 + 位移喂给 compute 侧
+        bool m_fluidDragging = false;
+        bool m_fluidPressLogged = false;
+        float m_fluidLastX = 0.5f;
+        float m_fluidLastY = 0.5f;
+
         bool m_initialized = false;
         bool m_running = true;
+
+        // ---- Compute 学习示例 ---------------------------------------------
+        // 预览区当前跑哪种 compute；真正生效（有资源）由 PreviewPanel 判断，
+        // 这里只记住用户的选择，菜单勾选与热更新都读它。
+        PreviewPanel::ComputeExample m_computeExample = PreviewPanel::ComputeExample::None;
+        // 显示管线的顶点 / 片段 spv 是否已成功灌进预览器
+        bool m_computeShaderReady = false;
     };
 
 } // namespace vk::engine

@@ -19,7 +19,9 @@ namespace vk::engine
     {
         Vertex,
         Geometry,
-        Fragment
+        Fragment,
+        // 计算阶段：<名字>.comp.glsl / <名字>.comp.hlsl
+        Compute
     };
 
     struct ShaderCompileResult
@@ -31,8 +33,8 @@ namespace vk::engine
     };
 
     // 按扩展名走不同的工具链：
-    //   .glsl -> glslc.exe -fshader-stage=<vert|frag|geom>
-    //   .hlsl -> dxc.exe -T <vs_6_0|ps_6_0|gs_6_0> -E main -spirv -fspv-target-env=vulkan1.2
+    //   .glsl -> glslc.exe -fshader-stage=<vert|frag|geom|comp>
+    //   .hlsl -> dxc.exe -T <vs_6_0|ps_6_0|gs_6_0|cs_6_0> -E main -spirv -fspv-target-env=vulkan1.2
     class ShaderCompiler
     {
     public:

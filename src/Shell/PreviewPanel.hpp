@@ -6,6 +6,9 @@
 #include <string>
 #include <vector>
 
+#include "Compute/ComputeImageFilter.hpp"
+#include "Compute/ComputeFluid.hpp"
+#include "Compute/ComputeParticles.hpp"
 #include "Gpu/GpuContext.hpp"
 #include "Render/LightingConfig.hpp"
 #include "Render/MaterialSettings.hpp"
@@ -135,9 +138,71 @@ namespace vk::engine
         // 必须在 renderPass 已 begin 之后调用，只写入 region 覆盖的像素。
         void record(vk::CommandBuffer commandBuffer, const PanelRect& region, float deltaSeconds);
 
+        // 必须在 renderPass begin 之前调用：只跑 compute 的 dispatch 与 barrier。
+        // Vulkan 不允许在 renderPass 内 dispatch（VUID-vkCmdDispatch-renderpass），
+        // 绘制部分仍由 record() 在 renderPass 内完成。
+        void recordCompute(vk::CommandBuffer commandBuffer, float deltaSeconds);
+
         bool pipelineReady() const { return static_cast<bool>(m_pipeline); }
         vk::Extent2D boundExtent() const { return m_boundExtent; }
         const std::string& description() const { return m_description; }
+
+        // ---------------------------------------------------------------------
+        // Compute 学习示例
+        //
+        // 显示侧永远是一条「全屏三角形 + 采样」的极简 graphics 管线：
+        // compute 把结果写进 storage image，显示管线再把它采到预览区。
+        // 这样 compute 的产物与 PBR 预览共用同一个 renderPass / 深度附件，
+        // 不必再维护一套 framebuffer。
+        // ---------------------------------------------------------------------
+        enum class ComputeExample
+        {
+            None = 0,        // 回到原 PBR 预览
+            ImageFilter = 1, // 阶段一：对 albedo 做灰度 / Sobel / 高斯
+            Particles = 2,   // 阶段二：40960 个粒子，compute 更新 + 点精灵加法混合
+            Fluid = 3,       // 阶段三：512x512 网格的 stable fluids（鼠标注入染料与速度）
+        };
+
+        void setParticleShaders(std::vector<std::uint32_t> computeCode,
+                                std::vector<std::uint32_t> vertexCode,
+                                std::vector<std::uint32_t> fragmentCode);
+
+        ComputeParticles& particles() { return m_particles; }
+        const ComputeParticles& particles() const { return m_particles; }
+
+        // 流体：SPIR-V 重新灌入即视为热更新，旧管线保留到新管线创建成功
+        void setFluidShader(std::vector<std::uint32_t> code);
+        ComputeFluid& fluid() { return m_fluid; }
+        const ComputeFluid& fluid() const { return m_fluid; }
+
+        // 鼠标注入：坐标已归一化到预览区 [0,1]，pressed 为左键按下
+        void setFluidPointer(float normalizedX, float normalizedY, bool pressed,
+                             float deltaX, float deltaY);
+
+        // 全屏显示的顶点 / 片段（由 App 用 ShaderCompiler 编译后灌进来）
+        void setDisplayShaders(std::vector<std::uint32_t> vertexCode,
+                               std::vector<std::uint32_t> fragmentCode,
+                               const std::string& description);
+
+        // 图像处理 compute 着色器（重新灌入即视为热更新，旧管线保留到新管线创建成功）
+        void setImageFilterShader(std::vector<std::uint32_t> code);
+
+        void setComputeExample(ComputeExample example);
+        ComputeExample computeExample() const { return m_computeExample; }
+        ComputeImageFilter& imageFilter() { return m_imageFilter; }
+        const ComputeImageFilter& imageFilter() const { return m_imageFilter; }
+        bool computeActive() const { return m_computeExample != ComputeExample::None; }
+
+    private:
+        bool createDisplayPipelineLayout();
+        bool createDisplayPipeline();
+        void destroyDisplayPipeline();
+        bool writeDisplayDescriptor();
+        bool writeDisplayDescriptorFor(vk::ImageView view);
+        void drawFullscreen(vk::CommandBuffer commandBuffer, const PanelRect& region);
+        void recordImageFilter(vk::CommandBuffer commandBuffer, const PanelRect& region, float deltaSeconds);
+        void recordParticles(vk::CommandBuffer commandBuffer, const PanelRect& region, float deltaSeconds);
+        void recordFluid(vk::CommandBuffer commandBuffer, const PanelRect& region, float deltaSeconds);
 
     private:
         bool createPipelineLayout();
@@ -204,6 +269,35 @@ namespace vk::engine
 
         PushConstants m_pushConstants{};
         float m_elapsedSeconds = 0.0f;
+
+        // ---- Compute 示例：显示侧（全屏三角形 + 采样 storage image）----
+        std::vector<std::uint32_t> m_displayVertexCode;
+        std::vector<std::uint32_t> m_displayFragmentCode;
+        std::string m_displayDescription = "compute 显示";
+
+        vk::DescriptorSetLayout m_displaySetLayout;
+        vk::DescriptorPool m_displayPool;
+        vk::DescriptorSet m_displaySet;
+        vk::PipelineLayout m_displayLayout;
+        vk::Pipeline m_displayPipeline;
+        bool m_displayDirty = true;
+        bool m_displayDescriptorsDirty = true;
+        // 「显示着色器还没到」是切换示例的头一两帧的正常状态，
+        // 每帧刷警告会把日志淹掉，这里只提示一次。
+        bool m_loggedDisplayPending = false;
+        vk::RenderPass m_displayRenderPass;
+        vk::ImageView m_displayedView;              // 显示侧当前绑定的 storage image 视图
+        bool m_loggedComputeFallback = false;
+        bool m_loggedFluidFallback = false;
+
+        ComputeExample m_computeExample = ComputeExample::None;
+        ComputeImageFilter m_imageFilter;
+        ComputeParticles m_particles;
+        ComputeFluid m_fluid;
+        ComputeFluid::SplatInput m_fluidSplat;   // 鼠标左键拖动积累的注入参数
+        float m_fluidPointerX = 0.5f;
+        float m_fluidPointerY = 0.5f;
+        float m_computeSeconds = 0.0f;
     };
 
 } // namespace vk::engine

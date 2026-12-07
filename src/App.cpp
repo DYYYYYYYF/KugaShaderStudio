@@ -52,29 +52,31 @@ namespace vk::engine
             switch (message)
             {
             case WM_LBUTTONDOWN:
-            {
-                ::SetFocus(hwnd);
-                ::SetCapture(hwnd);
-                if (g_previewOwner != nullptr)
-                {
-                    g_previewOwner->beginPreviewDrag(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
-                }
-                return 0;
-            }
             case WM_MOUSEMOVE:
-            {
-                if (g_previewOwner != nullptr)
-                {
-                    g_previewOwner->dragPreviewTo(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
-                }
-                return 0;
-            }
             case WM_LBUTTONUP:
             case WM_CAPTURECHANGED:
             {
+                RECT client{};
+                ::GetClientRect(hwnd, &client);
+                const int hostWidth = client.right - client.left;
+                const int hostHeight = client.bottom - client.top;
+                const int pointerX = GET_X_LPARAM(lparam);
+                const int pointerY = GET_Y_LPARAM(lparam);
                 if (g_previewOwner != nullptr)
                 {
-                    g_previewOwner->endPreviewDrag();
+                    if (message == WM_LBUTTONDOWN)
+                    {
+                        ::SetFocus(hwnd);
+                        ::SetCapture(hwnd);
+                        g_previewOwner->pointerDown(hostWidth, hostHeight, pointerX, pointerY);
+                        return 0;
+                    }
+                    if (message == WM_MOUSEMOVE)
+                    {
+                        g_previewOwner->pointerMove(hostWidth, hostHeight, pointerX, pointerY);
+                        return 0;
+                    }
+                    g_previewOwner->pointerUp();
                 }
                 if (message == WM_LBUTTONUP)
                 {
@@ -525,6 +527,22 @@ namespace vk::engine
         HMENU helpMenu = CreatePopupMenu();
         AppendMenuW(helpMenu, MF_STRING, kMenuHelpAbout, L"关于(&A)...");
 
+        // Compute 学习示例：四个互斥项（三种示例 + 禁用），勾选统一由 updateMenuChecks 打。
+        // 四个 ID 必须落在 CheckMenuRadioItem 的 first..last 区间里，且与菜单顺序一致。
+        HMENU computeFilterMenu = CreatePopupMenu();
+        AppendMenuW(computeFilterMenu, MF_STRING, kMenuComputeFilterGray, L"灰度(&G)");
+        AppendMenuW(computeFilterMenu, MF_STRING, kMenuComputeFilterSobel, L"Sobel 边缘(&S)");
+        AppendMenuW(computeFilterMenu, MF_STRING, kMenuComputeFilterGaussian, L"高斯模糊(&U)");
+
+        HMENU computeMenu = CreatePopupMenu();
+        AppendMenuW(computeMenu, MF_STRING, kMenuComputeImage, L"图像处理(&I)");
+        AppendMenuW(computeMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(computeFilterMenu), L"图像处理滤波(&L)");
+        AppendMenuW(computeMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(computeMenu, MF_STRING, kMenuComputeParticles, L"粒子火焰(&F)");
+        AppendMenuW(computeMenu, MF_STRING, kMenuComputeFluid, L"流体模拟(&D)");
+        AppendMenuW(computeMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(computeMenu, MF_STRING, kMenuComputeDisable, L"禁用 Compute(&X)");
+
         // 面板菜单：材质 / 光照 / 隐藏 三选一（互斥），勾选统一由 updateMenuChecks 打
         HMENU panelMenu = CreatePopupMenu();
         AppendMenuW(panelMenu, MF_STRING, kMenuPanelMaterial, L"材质面板(&M)");
@@ -538,6 +556,7 @@ namespace vk::engine
         AppendMenuW(m_menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(layoutMenu), L"布局(&V)");
         AppendMenuW(m_menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(lightingMenu), L"光照(&I)");
         AppendMenuW(m_menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(panelMenu), L"面板(&P)");
+        AppendMenuW(m_menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(computeMenu), L"Compute(&C)");
         AppendMenuW(m_menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(helpMenu), L"帮助(&H)");
 
         SetMenu(m_window.handle(), m_menuBar);
@@ -603,7 +622,7 @@ namespace vk::engine
             return;
         }
 
-        // 菜单顺序：文件 0 / 编辑 1 / 模型 2 / 语言 3 / 布局 4 / 光照 5 / 帮助 6。
+        // 菜单顺序：文件 0 / 编辑 1 / 模型 2 / 语言 3 / 布局 4 / 光照 5 / 面板 6 / Compute 7 / 帮助 8。
         // 新增菜单必须同步这里的 GetSubMenu 索引，否则勾选状态会打到隔壁菜单上。
         const HMENU modelMenu = GetSubMenu(m_menuBar, 2);
         if (modelMenu != nullptr)
@@ -667,6 +686,47 @@ namespace vk::engine
                                panelId, MF_BYCOMMAND);
         }
 
+        // Compute 菜单（索引 7）：图像处理 / 粒子火焰 / 流体模拟 / 禁用 四选一（radio），
+        // 子菜单里的灰度 / Sobel / 高斯三选一单独打勾，与示例选择互不影响。
+        const HMENU computeMenu = GetSubMenu(m_menuBar, 7);
+        if (computeMenu != nullptr)
+        {
+            UINT computeId = kMenuComputeDisable;
+            switch (m_computeExample)
+            {
+            case PreviewPanel::ComputeExample::ImageFilter: computeId = kMenuComputeImage; break;
+            case PreviewPanel::ComputeExample::None:
+            default:                                        computeId = kMenuComputeDisable; break;
+            }
+
+            CheckMenuRadioItem(computeMenu,
+                               static_cast<UINT>(kMenuComputeImage),
+                               static_cast<UINT>(kMenuComputeDisable),
+                               computeId,
+                               MF_BYCOMMAND);
+
+            // 图像处理滤波子菜单在「图像处理滤波(&L)」这一项下面，按文字找不方便，
+            // 这里用 ItemID 从父菜单直接取：位置 1 就是那个 popup（0 是图像处理）。
+            const HMENU filterMenu = GetSubMenu(computeMenu, 1);
+            if (filterMenu != nullptr)
+            {
+                UINT filterId = kMenuComputeFilterGray;
+                switch (m_preview.imageFilter().mode())
+                {
+                case ComputeImageFilter::Mode::Sobel:    filterId = kMenuComputeFilterSobel; break;
+                case ComputeImageFilter::Mode::Gaussian: filterId = kMenuComputeFilterGaussian; break;
+                case ComputeImageFilter::Mode::Grayscale:
+                default:                                 filterId = kMenuComputeFilterGray; break;
+                }
+
+                CheckMenuRadioItem(filterMenu,
+                                   static_cast<UINT>(kMenuComputeFilterGray),
+                                   static_cast<UINT>(kMenuComputeFilterGaussian),
+                                   filterId,
+                                   MF_BYCOMMAND);
+            }
+        }
+
         const UINT saveFlags = (m_editingFile.empty()) ? (MF_BYCOMMAND | MF_GRAYED) : (MF_BYCOMMAND | MF_ENABLED);
         EnableMenuItem(m_menuBar, static_cast<UINT>(kMenuFileSave), saveFlags);
     }
@@ -723,6 +783,15 @@ namespace vk::engine
         case kMenuModelReset:     onModelReset(); break;
 
         case kMenuLightingReload: onReloadLighting(); break;
+
+        case kMenuComputeImage:     onComputeExampleChanged(PreviewPanel::ComputeExample::ImageFilter); break;
+        case kMenuComputeDisable:   onComputeExampleChanged(PreviewPanel::ComputeExample::None); break;
+        case kMenuComputeParticles: onComputeExampleChanged(PreviewPanel::ComputeExample::Particles); break;
+        case kMenuComputeFluid:     onComputeExampleChanged(PreviewPanel::ComputeExample::Fluid); break;
+
+        case kMenuComputeFilterGray:     onComputeFilterChanged(ComputeImageFilter::Mode::Grayscale); break;
+        case kMenuComputeFilterSobel:    onComputeFilterChanged(ComputeImageFilter::Mode::Sobel); break;
+        case kMenuComputeFilterGaussian: onComputeFilterChanged(ComputeImageFilter::Mode::Gaussian); break;
 
         case kMenuLanguageGlsl:  onLanguageChanged(ShaderLanguage::Glsl); break;
         case kMenuLanguageHlsl:  onLanguageChanged(ShaderLanguage::Hlsl); break;
@@ -1422,7 +1491,42 @@ namespace vk::engine
         case WM_LBUTTONDOWN:
         {
             const POINT point = clientPoint(lparam);
-            if (currentLayout().containsSplitter(point.x, point.y))
+            const ViewLayout layout = currentLayout();
+
+            // 流体注入优先于分栏拖动：只有点在预览区里才算注入
+            if (m_computeExample == PreviewPanel::ComputeExample::Fluid &&
+                layout.previewVisible() && !layout.preview.empty())
+            {
+                const PanelRect& preview = layout.preview;
+                const bool inside = point.x >= preview.x && point.x < preview.x + preview.width &&
+                                    point.y >= preview.y && point.y < preview.y + preview.height;
+                if (inside && static_cast<float>(preview.width) > 0.0f &&
+                    static_cast<float>(preview.height) > 0.0f)
+                {
+                    m_fluidDragging = true;
+                    m_fluidLastX = std::clamp(static_cast<float>(point.x - preview.x) /
+                                                 static_cast<float>(preview.width),
+                                             0.0f, 1.0f);
+                    m_fluidLastY = std::clamp(static_cast<float>(point.y - preview.y) /
+                                                 static_cast<float>(preview.height),
+                                             0.0f, 1.0f);
+
+                    m_preview.setFluidPointer(m_fluidLastX, m_fluidLastY, true, 0.0f, 0.0f);
+                    SetCapture(m_window.handle());
+
+                    if (!m_fluidPressLogged)
+                    {
+                        m_fluidPressLogged = true;
+                        logInfo("流体注入已开始：鼠标左键在预览区拖动，注入位置 (%.2f, %.2f)，"
+                                "速度增量按帧间位移 × 1.2 缩放",
+                                m_fluidLastX, m_fluidLastY);
+                    }
+
+                    return static_cast<LRESULT>(0);
+                }
+            }
+
+            if (layout.containsSplitter(point.x, point.y))
             {
                 m_dragging = true;
                 SetCapture(m_window.handle());
@@ -1431,6 +1535,34 @@ namespace vk::engine
         }
         case WM_MOUSEMOVE:
         {
+            if (m_fluidDragging)
+            {
+                const POINT point = clientPoint(lparam);
+                const ViewLayout layout = currentLayout();
+                if (layout.previewVisible() && !layout.preview.empty() &&
+                    layout.preview.width > 0 && layout.preview.height > 0)
+                {
+                    const PanelRect& preview = layout.preview;
+                    const float normalizedX = std::clamp(static_cast<float>(point.x - preview.x) /
+                                                             static_cast<float>(preview.width),
+                                                         0.0f, 1.0f);
+                    const float normalizedY = std::clamp(static_cast<float>(point.y - preview.y) /
+                                                             static_cast<float>(preview.height),
+                                                         0.0f, 1.0f);
+
+                    // 位移直接当速度增量：拖得越快，注入的速度越大
+                    m_preview.setFluidPointer(normalizedX,
+                                              normalizedY,
+                                              true,
+                                              normalizedX - m_fluidLastX,
+                                              normalizedY - m_fluidLastY);
+
+                    m_fluidLastX = normalizedX;
+                    m_fluidLastY = normalizedY;
+                }
+                return static_cast<LRESULT>(0);
+            }
+
             if (!m_dragging)
             {
                 break;
@@ -1466,6 +1598,16 @@ namespace vk::engine
         }
         case WM_LBUTTONUP:
         {
+            if (m_fluidDragging)
+            {
+                m_fluidDragging = false;
+                m_preview.setFluidPointer(m_fluidLastX, m_fluidLastY, false, 0.0f, 0.0f);
+                ReleaseCapture();
+                logInfo("流体注入结束：最后注入位置 (%.2f, %.2f)，染料继续平流并扩散",
+                        m_fluidLastX, m_fluidLastY);
+                return static_cast<LRESULT>(0);
+            }
+
             if (m_dragging)
             {
                 m_dragging = false;
@@ -1744,6 +1886,17 @@ namespace vk::engine
                     return;
                 }
 
+                // 这一段跑在 renderPass 之外：dispatch 只允许在这里录制
+                // （VUID-vkCmdDispatch-renderpass），绘制留给下面的 record 回调。
+                m_preview.recordCompute(commandBuffer, deltaSeconds);
+            },
+            [this, viewLayout, deltaSeconds](vk::CommandBuffer commandBuffer, vk::Extent2D)
+            {
+                if (!viewLayout.previewVisible())
+                {
+                    return;
+                }
+
                 // 渲染目标是预览子窗口，viewport / scissor 用本地坐标 (0,0,w,h)
                 const vk::Extent2D previewExtent = m_target.extent();
                 m_preview.record(commandBuffer,
@@ -1793,6 +1946,14 @@ namespace vk::engine
 
             const std::wstring base = filename.substr(0, dot);
             const std::wstring remainder = filename.substr(dot + 1);
+
+            // display.* 是 Compute 示例专用的全屏显示着色器，不是可编辑的 PBR 着色器对。
+            // 不过滤的话 selectShaderPair「取最新」会把默认 PBR 管线换成 display，
+            // 预览区直接黑屏。
+            if (base == L"display")
+            {
+                continue;
+            }
 
             const bool isVertex = remainder.rfind(L"vert", 0) == 0;
             const bool isFragment = remainder.rfind(L"frag", 0) == 0;
@@ -1846,6 +2007,19 @@ namespace vk::engine
         if (candidates.empty())
         {
             return ShaderPair{};
+        }
+
+        // 没有指定偏好时优先 base 对：预览区的 PBR 管线固定消费 position/normal/color/texcoord，
+        // 换用 particles 之类的示例着色器会与管线布局失配（校验层 07988 / OutputNotConsumed）。
+        if (preferredStem.empty())
+        {
+            for (const ShaderPair& pair : candidates)
+            {
+                if (stemOf(pair.vertex) == L"base")
+                {
+                    return pair;
+                }
+            }
         }
 
         if (!preferredStem.empty())
@@ -1974,7 +2148,309 @@ namespace vk::engine
 
         setStatus(status, true);
         updateWindowTitle();
+
+        // Compute 示例与 PBR 着色器互不影响：这里顺带刷新一次 compute 侧代码，
+        // 失败只告警（PreviewPanel 会保留旧管线继续跑），不能把 PBR 编译结果也判成失败。
+        if (m_computeExample != PreviewPanel::ComputeExample::None || !m_computeShaderReady)
+        {
+            compileComputeShaderSet();
+        }
+
         return true;
+    }
+
+    bool App::compileComputeShaderSet()
+    {
+        if (m_shaderRoot.empty() || m_spirvDirectory.empty())
+        {
+            logWarning("Compute 着色器编译跳过：shader 根目录 / SPIR-V 目录尚未就绪");
+            return false;
+        }
+
+        // 目录约定：shaders/glsl/*.comp.glsl、shaders/hlsl/*.comp.hlsl
+        // 显示侧与 compute 侧都跟随当前语言（与 语言 菜单一致），保证「GLSL / HLSL 等价」。
+        const std::wstring languageTag = (m_language == ShaderLanguage::Glsl) ? L"glsl" : L"hlsl";
+        const std::wstring extension = (m_language == ShaderLanguage::Glsl) ? L".glsl" : L".hlsl";
+        const Path languageRoot = m_shaderRoot / languageTag;
+
+        if (!std::filesystem::is_directory(languageRoot))
+        {
+            logWarning("Compute 着色器目录不存在：%s（预览继续走 PBR）", displayPath(languageRoot).c_str());
+            return false;
+        }
+
+        const Path displayVertex = languageRoot / (L"display.vert" + extension);
+        const Path displayFragment = languageRoot / (L"display.frag" + extension);
+        const Path imageFilterSource = languageRoot / (L"image_filter.comp" + extension);
+
+        auto compileInto = [&](const Path& source, ShaderStage stage, const std::wstring& spirvName,
+                               std::vector<std::uint32_t>& code) -> bool
+        {
+            if (!pathExists(source))
+            {
+                logWarning("着色器缺失：%s", displayPath(source).c_str());
+                return false;
+            }
+
+            const Path spirv = m_spirvDirectory / spirvName;
+            const ShaderCompileResult result = m_compiler.compile(source, stage, m_language, spirv);
+            if (!result.success)
+            {
+                logWarning("着色器编译失败（%s）：%s", displayPath(source).c_str(), result.message.c_str());
+                return false;
+            }
+
+            if (!readSpirv(spirv, code))
+            {
+                logWarning("SPIR-V 读取失败：%s", displayPath(spirv).c_str());
+                return false;
+            }
+
+            return true;
+        };
+
+        std::vector<std::uint32_t> displayVertexCode;
+        std::vector<std::uint32_t> displayFragmentCode;
+
+        const std::wstring vertexSpirvName = L"display.vert." + languageTag + L".spv";
+        const std::wstring fragmentSpirvName = L"display.frag." + languageTag + L".spv";
+
+        if (!compileInto(displayVertex, ShaderStage::Vertex, vertexSpirvName, displayVertexCode) ||
+            !compileInto(displayFragment, ShaderStage::Fragment, fragmentSpirvName, displayFragmentCode))
+        {
+            // 失败不改动 PreviewPanel 里已有的 display 代码，旧管线继续可用
+            logWarning("Compute 显示着色器未就绪，沿用上一次的显示管线");
+            return false;
+        }
+
+        std::string description = ShaderCompiler::toString(m_language);
+        description += " · 全屏三角形 + 采样 compute storage image";
+
+        const std::size_t displayVertexWords = displayVertexCode.size();
+        const std::size_t displayFragmentWords = displayFragmentCode.size();
+
+        m_preview.setDisplayShaders(std::move(displayVertexCode), std::move(displayFragmentCode), description);
+        m_computeShaderReady = true;
+        logInfo("Compute 显示着色器已加载：display.vert%s / display.frag%s（%u 字 / %u 字）",
+                toUtf8(extension).c_str(),
+                toUtf8(extension).c_str(),
+                static_cast<unsigned>(displayVertexWords),
+                static_cast<unsigned>(displayFragmentWords));
+
+        if (m_computeExample == PreviewPanel::ComputeExample::ImageFilter)
+        {
+            std::vector<std::uint32_t> filterCode;
+            const std::wstring filterSpirvName = L"image_filter.comp." + languageTag + L".spv";
+
+            if (!compileInto(imageFilterSource, ShaderStage::Compute, filterSpirvName, filterCode))
+            {
+                logWarning("图像处理 compute 着色器未就绪，保留旧 compute 管线");
+                return false;
+            }
+
+            const std::size_t wordCount = filterCode.size();
+            m_preview.setImageFilterShader(std::move(filterCode));
+
+            logInfo("图像处理 compute 着色器已加载：image_filter.comp%s（%u 字）· local_size 由着色器决定，"
+                    "dispatch 尺寸 = ceil(贴图宽高 / local_size)",
+                    toUtf8(extension).c_str(),
+                    static_cast<unsigned>(wordCount));
+        }
+
+        if (m_computeExample == PreviewPanel::ComputeExample::Particles)
+        {
+            const Path particleCompute = languageRoot / (L"particles.comp" + extension);
+            const Path particleVertex = languageRoot / (L"particles.vert" + extension);
+            const Path particleFragment = languageRoot / (L"particles.frag" + extension);
+
+            std::vector<std::uint32_t> computeCode;
+            std::vector<std::uint32_t> vertexCode;
+            std::vector<std::uint32_t> fragmentCode;
+
+            const std::wstring computeSpirvName = L"particles.comp." + languageTag + L".spv";
+            const std::wstring vertexSpirvName = L"particles.vert." + languageTag + L".spv";
+            const std::wstring fragmentSpirvName = L"particles.frag." + languageTag + L".spv";
+
+            if (!compileInto(particleCompute, ShaderStage::Compute, computeSpirvName, computeCode) ||
+                !compileInto(particleVertex, ShaderStage::Vertex, vertexSpirvName, vertexCode) ||
+                !compileInto(particleFragment, ShaderStage::Fragment, fragmentSpirvName, fragmentCode))
+            {
+                logWarning("粒子着色器未就绪，保留上一版粒子管线（画面继续用旧 SPIR-V）");
+                return false;
+            }
+
+            const std::size_t computeWords = computeCode.size();
+            const std::size_t drawWords = vertexCode.size() + fragmentCode.size();
+
+            m_preview.setParticleShaders(std::move(computeCode),
+                                        std::move(vertexCode),
+                                        std::move(fragmentCode));
+
+            logInfo("粒子着色器已加载：particles.comp（%u 字）/ particles.vert + .frag（%u 字）· "
+                    "%u 个粒子，local_size 256 → dispatch %u×1×1",
+                    static_cast<unsigned>(computeWords),
+                    static_cast<unsigned>(drawWords),
+                    m_preview.particles().particleCount(),
+                    (m_preview.particles().particleCount() + 255u) / 256u);
+        }
+
+        if (m_computeExample == PreviewPanel::ComputeExample::Fluid)
+        {
+            const Path fluidCompute = languageRoot / (L"fluid.comp" + extension);
+
+            std::vector<std::uint32_t> fluidCode;
+            const std::wstring fluidSpirvName = L"fluid.comp." + languageTag + L".spv";
+
+            if (!compileInto(fluidCompute, ShaderStage::Compute, fluidSpirvName, fluidCode))
+            {
+                logWarning("流体着色器未就绪，保留上一版流体管线（画面继续用旧 SPIR-V）");
+                return false;
+            }
+
+            const std::size_t wordCount = fluidCode.size();
+            const std::uint32_t grid = m_preview.fluid().gridSize();
+            const std::uint32_t groups = (grid + 15u) / 16u;
+
+            m_preview.setFluidShader(std::move(fluidCode));
+
+            logInfo("流体着色器已加载：fluid.comp%s（%u 字）· 网格 %u×%u，"
+                    "local_size 16×16 → dispatch %u×%u，每帧 9 个 pass",
+                    toUtf8(extension).c_str(),
+                    static_cast<unsigned>(wordCount),
+                    grid, grid, groups, groups);
+        }
+
+        return true;
+    }
+
+    void App::onComputeExampleChanged(PreviewPanel::ComputeExample example)
+    {
+        if (m_computeExample == example)
+        {
+            refreshComputeState("Compute 示例未变化");
+            return;
+        }
+
+        m_computeExample = example;
+        m_preview.setComputeExample(example);
+
+        // 图像处理的输入就是材质 albedo：还没选贴图时自动挂一张工程自带的 UV 网格图，
+        // 否则 compute 分支会一直因为"没有输入"退回 PBR。
+        if (example == PreviewPanel::ComputeExample::ImageFilter && m_material.albedoMap.empty())
+        {
+            const Path exeDir = executableDirectory();
+            const Path projectRoot = exeDir.parent_path().parent_path().parent_path();
+            const Path defaults[] = { projectRoot / L"assets" / L"textures" / L"albedo_uvgrid.png",
+                                      exeDir / L"assets" / L"textures" / L"albedo_uvgrid.png" };
+            for (const Path& candidate : defaults)
+            {
+                std::error_code code;
+                if (std::filesystem::is_regular_file(candidate, code) && !code)
+                {
+                    applyTexturePath(TextureSlot::Albedo, toUtf8(candidate.wstring()),
+                                     "图像处理默认输入贴图");
+                    break;
+                }
+            }
+        }
+
+        // 流体：默认指针停在中心且不注入，避免刚切过来就在画面中间喷一团
+        if (example == PreviewPanel::ComputeExample::Fluid)
+        {
+            m_fluidDragging = false;
+            m_fluidPressLogged = false;
+            m_fluidLastX = 0.5f;
+            m_fluidLastY = 0.5f;
+            m_preview.setFluidPointer(0.5f, 0.5f, false, 0.0f, 0.0f);
+        }
+
+        // 切到示例时确保 compute 侧代码是最新的（改过 .comp 又没保存主 shader 时也能生效）
+        if (example != PreviewPanel::ComputeExample::None)
+        {
+            compileComputeShaderSet();
+        }
+
+        refreshComputeState("切换 Compute 示例");
+
+        if (example == PreviewPanel::ComputeExample::None)
+        {
+            setStatus("已禁用 Compute，预览区回到 PBR", true);
+        }
+    }
+
+    void App::onComputeFilterChanged(ComputeImageFilter::Mode mode)
+    {
+        ComputeImageFilter& filter = m_preview.imageFilter();
+        if (filter.mode() == mode)
+        {
+            refreshComputeState("滤波未变化");
+            return;
+        }
+
+        filter.setMode(mode);
+
+        // 只改 push_constant 里的 mode，不重建任何资源：descriptor / pipeline / 输出图都复用
+        logInfo("图像处理滤波切换：%s（mode=%d，sigma=%.2f，不重建资源）",
+                filter.modeName(),
+                static_cast<int>(mode),
+                static_cast<double>(filter.sigma()));
+
+        refreshComputeState("滤波切换");
+    }
+
+    void App::refreshComputeState(const char* reason)
+    {
+        updateMenuChecks();
+
+        std::string text;
+        if (m_computeExample == PreviewPanel::ComputeExample::None)
+        {
+            text = "Compute 已禁用，预览区走 PBR";
+        }
+        else if (m_computeExample == PreviewPanel::ComputeExample::ImageFilter)
+        {
+            text = "Compute 模式：图像处理（";
+            text += m_preview.imageFilter().modeName();
+
+            if (!m_computeShaderReady)
+            {
+                text += "）显示着色器未就绪";
+            }
+            else if (!m_preview.imageFilter().pipelineReady())
+            {
+                text += "）compute 管线等待中";
+            }
+            else
+            {
+                text += "）compute 管线就绪";
+            }
+        }
+        else if (m_computeExample == PreviewPanel::ComputeExample::Particles)
+        {
+            const ComputeParticles& particles = m_preview.particles();
+            text = "Compute 模式：粒子火焰（";
+            text += std::to_string(particles.particleCount());
+            text += particles.graphicsReady() ? " 个粒子，compute + 绘制双管线就绪"
+                                              : " 个粒子，绘制管线等待中";
+            text += "）";
+        }
+        else if (m_computeExample == PreviewPanel::ComputeExample::Fluid)
+        {
+            text = "Compute 模式：流体模拟（512×512 网格，左键拖动注入染料）";
+        }
+        else
+        {
+            text = "Compute 模式：未知示例";
+        }
+
+        if (reason != nullptr && *reason != '\0')
+        {
+            logInfo("%s → %s", reason, text.c_str());
+        }
+        else
+        {
+            logInfo("%s", text.c_str());
+        }
     }
 
     void App::processShaderChanges()
@@ -1988,12 +2464,45 @@ namespace vk::engine
 
         logInfo("检测到 %u 个 shader 文件变更，触发热重编译", static_cast<unsigned>(changes.size()));
 
+        // .comp 走 compute 侧的编译入口，别拿它去重建 graphics 管线
+        bool computeChanged = false;
+        bool graphicsChanged = false;
+
         for (const Path& change : changes)
         {
             logInfo("  变更：%s", displayPath(change).c_str());
+
+            const std::wstring name = change.filename().wstring();
+            if (name.find(L".comp.") != std::wstring::npos || name.find(L".compute.") != std::wstring::npos)
+            {
+                computeChanged = true;
+            }
+            else
+            {
+                graphicsChanged = true;
+            }
         }
 
-        compileActiveShaderSet();
+        if (graphicsChanged)
+        {
+            compileActiveShaderSet();
+        }
+
+        if (computeChanged)
+        {
+            if (m_computeExample == PreviewPanel::ComputeExample::None)
+            {
+                logInfo("compute 着色器有变更，但当前未启用 Compute 示例，切到示例时再编译");
+            }
+            else
+            {
+                // 这里就是 compute 热更新的落点：重编 + 重建 compute pipeline，
+                // 编不过时 compute 侧自己保留旧管线，画面不中断
+                logInfo("compute 着色器变更，触发 compute 热重编译");
+                compileComputeShaderSet();
+                refreshComputeState("compute 着色器热更新");
+            }
+        }
     }
 
     void App::reportFailure(const std::string& message)
@@ -2420,6 +2929,78 @@ namespace vk::engine
 
     // ---------------------------------------------------------------------------
     // 预览区鼠标交互：左键拖拽旋转，滚轮缩放
+    void App::pointerDown(int hostWidth, int hostHeight, int x, int y)
+    {
+        // 预览子窗口既承载相机拖拽，也承载流体注入：按当前 Compute 示例分派，
+        // 只有「流体 + 流体管线就绪」才吞掉这次按下，其余情况照旧转相机。
+        const bool fluidMode = m_computeExample == PreviewPanel::ComputeExample::Fluid &&
+                               m_preview.fluid().pipelineReady();
+        const float width = static_cast<float>(hostWidth);
+        const float height = static_cast<float>(hostHeight);
+
+        if (fluidMode && width > 0.0f && height > 0.0f)
+        {
+            m_fluidDragging = true;
+            m_fluidLastX = std::clamp(static_cast<float>(x) / width, 0.0f, 1.0f);
+            m_fluidLastY = std::clamp(static_cast<float>(y) / height, 0.0f, 1.0f);
+            m_preview.setFluidPointer(m_fluidLastX, m_fluidLastY, true, 0.0f, 0.0f);
+
+            if (!m_fluidPressLogged)
+            {
+                m_fluidPressLogged = true;
+                logInfo("流体注入已开始：鼠标左键在预览区拖动，注入位置 (%.2f, %.2f)，"
+                        "速度增量按帧间位移 × 1.2 缩放",
+                        m_fluidLastX, m_fluidLastY);
+            }
+            return;
+        }
+
+        beginPreviewDrag(x, y);
+    }
+
+    void App::pointerMove(int hostWidth, int hostHeight, int x, int y)
+    {
+        if (!m_fluidDragging)
+        {
+            dragPreviewTo(x, y);
+            return;
+        }
+
+        if (hostWidth <= 0 || hostHeight <= 0)
+        {
+            return;
+        }
+
+        // 捕获状态下鼠标可以跑出客户区，x/y 会变成负数或超过宽高；
+        // 这时如果继续 clamp 到 [0,1] 注入，染料就会贴着边界狂喷，看起来像随机噪声。
+        if (x < 0 || y < 0 || x >= hostWidth || y >= hostHeight)
+        {
+            return;
+        }
+
+        const float normalizedX = std::clamp(static_cast<float>(x) / static_cast<float>(hostWidth), 0.0f, 1.0f);
+        const float normalizedY = std::clamp(static_cast<float>(y) / static_cast<float>(hostHeight), 0.0f, 1.0f);
+
+        m_preview.setFluidPointer(normalizedX, normalizedY, true,
+                                  normalizedX - m_fluidLastX, normalizedY - m_fluidLastY);
+        m_fluidLastX = normalizedX;
+        m_fluidLastY = normalizedY;
+    }
+
+    void App::pointerUp()
+    {
+        if (m_fluidDragging)
+        {
+            m_fluidDragging = false;
+            m_preview.setFluidPointer(m_fluidLastX, m_fluidLastY, false, 0.0f, 0.0f);
+            logInfo("流体注入结束：最后注入位置 (%.2f, %.2f)，染料继续平流并扩散",
+                    m_fluidLastX, m_fluidLastY);
+            return;
+        }
+
+        endPreviewDrag();
+    }
+
     // ---------------------------------------------------------------------------
     void App::beginPreviewDrag(int x, int y)
     {

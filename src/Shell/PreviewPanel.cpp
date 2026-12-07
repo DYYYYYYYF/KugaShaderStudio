@@ -86,6 +86,44 @@ namespace vk::engine
             return false;
         }
 
+        // ---------------------------------------------------------------------
+        // Compute 示例的基础设施：只建 layout / pool / set，
+        // 真正的 compute pipeline 与输出 storage image 留到着色器就绪、
+        // 输入尺寸确定之后再建，避免启动阶段做无用功。
+        // ---------------------------------------------------------------------
+        const bool imageFilterCreated = m_imageFilter.create(gpu);
+
+        if (!imageFilterCreated)
+        {
+            logWarning("Compute 图像处理基础设施未就绪（预览仍可走 PBR）");
+        }
+
+        // 粒子缓冲一次性建好并上传初值；40960 个粒子 * 48 字节 = 1.875 MiB，
+        // 之后每帧只在 GPU 上就地更新，不再回读 CPU。
+        if (m_particles.create(gpu, 40960))
+        {
+            logInfo("Compute 粒子示例基础设施就绪：粒子数量 %u（>= 4 万要求），"
+                    "每帧 1 次 dispatch + 1 次 draw，无 CPU 回读",
+                    m_particles.particleCount());
+        }
+        else
+        {
+            logWarning("Compute 粒子示例基础设施未就绪，粒子火焰示例将回退 PBR 预览");
+        }
+
+        // 流体：七张 512x512 RGBA32F 存储图一次性建好（约 7 × 4 MiB），
+        // 之后每帧只 dispatch，不重建任何资源。
+        if (m_fluid.create(gpu, 512))
+        {
+            logInfo("Compute 流体示例基础设施就绪：%ux%u 网格，七张 RGBA32F 存储图，"
+                    "待着色器到位后建管线",
+                    m_fluid.extent().width, m_fluid.extent().height);
+        }
+        else
+        {
+            logWarning("Compute 流体示例基础设施未就绪，流体模拟将回退 PBR 预览");
+        }
+
         logInfo("预览渲染器就绪：%s（%zu 顶点 / %u 索引 / %d 个光源）",
                 m_mesh.name.c_str(), m_mesh.vertices.size(), m_indexCount, m_lighting.lightCount);
         return true;
@@ -96,6 +134,10 @@ namespace vk::engine
         if (m_gpu != nullptr)
         {
             destroyGraphicsPipeline();
+            destroyDisplayPipeline();
+            m_imageFilter.destroy();
+            m_particles.destroy();
+            m_fluid.destroy();
             destroyMeshBuffers();
             destroyLightResources();
 
@@ -165,7 +207,8 @@ namespace vk::engine
 
         // 与 push constant 的区间严格一致，避免 VUID-VkGraphicsPipelineCreateInfo-layout-07987
         vk::PushConstantRange range{};
-        range.stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+        range.stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eGeometry |
+            vk::ShaderStageFlagBits::eFragment;
         range.offset = 0;
         range.size = static_cast<std::uint32_t>(sizeof(PushConstants));
 
@@ -1327,6 +1370,34 @@ namespace vk::engine
 
         writeLightUniform();
 
+        // Compute 显示侧：只在「确实要用」且 renderPass 变了 / 着色器换了时重建，
+        // 与 PBR 管线各自独立，互不拖累。
+        if (m_computeExample != ComputeExample::None && renderPass)
+        {
+            const bool displayStale = !m_displayPipeline || m_displayDirty ||
+                                      m_displayRenderPass != renderPass;
+            if (displayStale)
+            {
+                m_displayRenderPass = renderPass;
+                m_displayDirty = true;
+                createDisplayPipeline();
+            }
+        }
+
+        // 粒子绘制管线依赖 renderPass：换了就重建，没换直接命中缓存返回。
+        // 失败只打一次警告，record 会继续画 PBR，用户不至于看到全黑。
+        if (m_computeExample == ComputeExample::Particles && m_displayPipeline &&
+            m_particles.gpuReady() && m_particles.computeReady())
+        {
+            // 注意别用 ready()：它是 compute + graphics 同时就绪，
+            // 而图形管线正是在这里创建的，用 ready() 会形成死循环（永远不建）。
+            if (!m_particles.createGraphicsPipeline(renderPass) && !m_loggedComputeFallback)
+            {
+                m_loggedComputeFallback = true;
+                logWarning("粒子绘制管线未就绪（着色器缺失或 renderPass 不兼容），预览继续走 PBR");
+            }
+        }
+
         const bool renderPassChanged = (m_boundRenderPass != renderPass);
         const bool needsRebuild = !m_pipeline || m_pipelineDirty || renderPassChanged;
 
@@ -1357,6 +1428,56 @@ namespace vk::engine
         }
 
         m_elapsedSeconds += deltaSeconds;
+
+        // ---- Compute 示例：图像处理 ----
+        // 只有「显示管线 + compute 管线 + 已从磁盘加载的 albedo」三者齐备才接管预览区，
+        // 否则继续画 PBR，避免用户看到黑屏却不知道是配置没到位。
+        // ---- Compute 示例：粒子火焰 ----
+        // compute 更新 SSBO，紧接着 graphics 直接读同一块 SSBO 画点精灵；
+        // 两条管线都就绪才接管，否则继续画 PBR（避免黑屏）。
+        if (m_computeExample == ComputeExample::Particles && m_displayPipeline &&
+            m_particles.ready() && m_particles.graphicsReady())
+        {
+            recordParticles(commandBuffer, region, deltaSeconds);
+            return;
+        }
+
+        // ---- Compute 示例：流体 ----
+        // compute 侧每帧把染料图算完并转成 SHADER_READ_ONLY，紧接着用同一条 display 管线采样，
+        // 所以不需要 CPU 侧读回，也不需要额外 framebuffer。
+        if (m_computeExample == ComputeExample::Fluid && m_displayPipeline &&
+            m_fluid.pipelineReady())
+        {
+            recordFluid(commandBuffer, region, deltaSeconds);
+            return;
+        }
+
+        if (m_computeExample == ComputeExample::Fluid && !m_loggedFluidFallback)
+        {
+            m_loggedFluidFallback = true;
+            logWarning("Compute 流体暂不可用（显示管线 / 流体管线 / 着色器任一缺失），预览继续走 PBR");
+        }
+
+        bool computeBranch = false;
+        if (m_computeExample == ComputeExample::ImageFilter &&
+            m_displayPipeline && m_textureResourcesReady && m_textures[0].loaded &&
+            m_imageFilter.pipelineReady())
+        {
+            // 输出图的创建已挪到 recordCompute()（renderPass 外），这里只等它可用
+            computeBranch = m_imageFilter.outputReady();
+        }
+
+        if (computeBranch)
+        {
+            recordImageFilter(commandBuffer, region, deltaSeconds);
+            return;
+        }
+
+        if (m_computeExample == ComputeExample::ImageFilter && !computeBranch && !m_loggedComputeFallback)
+        {
+            m_loggedComputeFallback = true;
+            logWarning("Compute 图像处理暂不可用（显示管线 / compute 管线 / albedo 贴图任一缺失），预览继续走 PBR");
+        }
 
         // 光源 / 材质 UBO：脏标记驱动，避免每帧重传
         writeLightUniform();
@@ -1421,6 +1542,528 @@ namespace vk::engine
         commandBuffer.bindVertexBuffers(0, m_vertexBuffer.buffer, vk::DeviceSize{ 0 });
         commandBuffer.bindIndexBuffer(m_indexBuffer.buffer, vk::DeviceSize{ 0 }, vk::IndexType::eUint32);
         commandBuffer.drawIndexed(m_indexCount, 1, 0, 0, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Compute 学习示例：显示侧
+    //
+    // 顶点着色器用 gl_VertexIndex 直接拼出一个覆盖全屏的三角形，不占任何顶点缓冲；
+    // 片段着色器只做一件事：把 storage image 采样出来。深度测试关掉，
+    // 这样即使 renderPass 带深度附件也不会干扰。
+    // -------------------------------------------------------------------------
+    bool PreviewPanel::createDisplayPipelineLayout()
+    {
+        if (m_gpu == nullptr || static_cast<bool>(m_displaySetLayout))
+        {
+            return static_cast<bool>(m_displaySetLayout);
+        }
+
+        const vk::Device device = m_gpu->device();
+
+        try
+        {
+            const vk::DescriptorSetLayoutBinding binding{ 0,
+                                                           vk::DescriptorType::eCombinedImageSampler,
+                                                           1,
+                                                           vk::ShaderStageFlagBits::eFragment };
+
+            vk::DescriptorSetLayoutCreateInfo layoutInfo{};
+            layoutInfo.bindingCount = 1;
+            layoutInfo.pBindings = &binding;
+            m_displaySetLayout = device.createDescriptorSetLayout(layoutInfo);
+
+            const vk::DescriptorPoolSize poolSize{ vk::DescriptorType::eCombinedImageSampler, 1 };
+            vk::DescriptorPoolCreateInfo poolInfo{};
+            poolInfo.maxSets = 1;
+            poolInfo.poolSizeCount = 1;
+            poolInfo.pPoolSizes = &poolSize;
+            m_displayPool = device.createDescriptorPool(poolInfo);
+
+            vk::DescriptorSetAllocateInfo allocateInfo{};
+            allocateInfo.descriptorPool = m_displayPool;
+            allocateInfo.descriptorSetCount = 1;
+            allocateInfo.pSetLayouts = &m_displaySetLayout;
+            m_displaySet = device.allocateDescriptorSets(allocateInfo).front();
+
+            vk::PipelineLayoutCreateInfo pipelineLayoutInfo{};
+            pipelineLayoutInfo.setLayoutCount = 1;
+            pipelineLayoutInfo.pSetLayouts = &m_displaySetLayout;
+            m_displayLayout = device.createPipelineLayout(pipelineLayoutInfo);
+            return true;
+        }
+        catch (const std::exception& error)
+        {
+            logError("Compute 显示管线布局创建异常：%s", error.what());
+            return false;
+        }
+    }
+
+    bool PreviewPanel::createDisplayPipeline()
+    {
+        m_displayDirty = false;
+
+        if (m_gpu == nullptr || !m_displayRenderPass)
+        {
+            return false;
+        }
+
+        if (m_displayVertexCode.empty() || m_displayFragmentCode.empty())
+        {
+            if (!m_loggedDisplayPending)
+            {
+                m_loggedDisplayPending = true;
+                logWarning("Compute 显示管线：着色器代码尚未就绪，等待中（仅提示一次）");
+            }
+            return false;
+        }
+
+        m_loggedDisplayPending = false;
+
+        if (!createDisplayPipelineLayout())
+        {
+            return false;
+        }
+
+        const vk::Device device = m_gpu->device();
+
+        try
+        {
+            const auto makeModule = [&device](const std::vector<std::uint32_t>& code) {
+                vk::ShaderModuleCreateInfo moduleInfo{};
+                moduleInfo.codeSize = code.size() * sizeof(std::uint32_t);
+                moduleInfo.pCode = code.data();
+                return device.createShaderModule(moduleInfo);
+            };
+
+            const vk::ShaderModule vertexModule = makeModule(m_displayVertexCode);
+            const vk::ShaderModule fragmentModule = makeModule(m_displayFragmentCode);
+
+            // 顶点输入为空：全屏三角形靠 gl_VertexIndex 算，不读顶点缓冲
+            const vk::PipelineVertexInputStateCreateInfo vertexInput{};
+            const vk::PipelineInputAssemblyStateCreateInfo inputAssembly{
+                vk::PipelineInputAssemblyStateCreateFlags{},
+                vk::PrimitiveTopology::eTriangleList,
+                VK_FALSE
+            };
+
+            const vk::PipelineViewportStateCreateInfo viewportState{
+                vk::PipelineViewportStateCreateFlags{}, 1, nullptr, 1, nullptr
+            };
+            const vk::PipelineRasterizationStateCreateInfo rasterization{
+                vk::PipelineRasterizationStateCreateFlags{},
+                VK_FALSE, VK_FALSE,
+                vk::PolygonMode::eFill,
+                vk::CullModeFlagBits::eNone,
+                vk::FrontFace::eCounterClockwise,
+                VK_FALSE, 0.0f, 0.0f, 0.0f, 1.0f
+            };
+            const vk::PipelineMultisampleStateCreateInfo multisample{
+                vk::PipelineMultisampleStateCreateFlags{},
+                vk::SampleCountFlagBits::e1,
+                VK_FALSE, 0.0f, nullptr, VK_FALSE, VK_FALSE
+            };
+            const vk::PipelineColorBlendAttachmentState blendAttachment{
+                VK_FALSE,
+                vk::BlendFactor::eOne, vk::BlendFactor::eZero, vk::BlendOp::eAdd,
+                vk::BlendFactor::eOne, vk::BlendFactor::eZero, vk::BlendOp::eAdd,
+                vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA
+            };
+            const vk::PipelineColorBlendStateCreateInfo colorBlend{
+                vk::PipelineColorBlendStateCreateFlags{},
+                VK_FALSE,
+                vk::LogicOp::eCopy,
+                1,
+                &blendAttachment
+            };
+
+            // 深度测试关：全屏三角形不参与立方体的深度关系
+            const vk::PipelineDepthStencilStateCreateInfo noDepth{};
+
+            const std::array<vk::DynamicState, 2> dynamicStates = {
+                vk::DynamicState::eViewport, vk::DynamicState::eScissor
+            };
+            const vk::PipelineDynamicStateCreateInfo dynamicState{
+                vk::PipelineDynamicStateCreateFlags{},
+                static_cast<std::uint32_t>(dynamicStates.size()),
+                dynamicStates.data()
+            };
+
+            const std::array<vk::PipelineShaderStageCreateInfo, 2> stages = {
+                vk::PipelineShaderStageCreateInfo{
+                    vk::PipelineShaderStageCreateFlags{},
+                    vk::ShaderStageFlagBits::eVertex,
+                    vertexModule,
+                    "main",
+                    nullptr
+                },
+                vk::PipelineShaderStageCreateInfo{
+                    vk::PipelineShaderStageCreateFlags{},
+                    vk::ShaderStageFlagBits::eFragment,
+                    fragmentModule,
+                    "main",
+                    nullptr
+                },
+            };
+
+            vk::GraphicsPipelineCreateInfo pipelineInfo{};
+            pipelineInfo.stageCount = static_cast<std::uint32_t>(stages.size());
+            pipelineInfo.pStages = stages.data();
+            pipelineInfo.pVertexInputState = &vertexInput;
+            pipelineInfo.pInputAssemblyState = &inputAssembly;
+            pipelineInfo.pViewportState = &viewportState;
+            pipelineInfo.pRasterizationState = &rasterization;
+            pipelineInfo.pMultisampleState = &multisample;
+            pipelineInfo.pDepthStencilState = &noDepth;
+            pipelineInfo.pColorBlendState = &colorBlend;
+            pipelineInfo.pDynamicState = &dynamicState;
+            pipelineInfo.layout = m_displayLayout;
+            pipelineInfo.renderPass = m_displayRenderPass;
+            pipelineInfo.subpass = 0;
+
+            const vk::ResultValue<vk::Pipeline> created =
+                device.createGraphicsPipeline(vk::PipelineCache{}, pipelineInfo);
+
+            device.destroyShaderModule(vertexModule);
+            device.destroyShaderModule(fragmentModule);
+
+            if (created.result != vk::Result::eSuccess || !created.value)
+            {
+                logError("Compute 显示管线创建失败：%s", vk::to_string(created.result).c_str());
+                return false;
+            }
+
+            if (m_displayPipeline)
+            {
+                // 旧显示管线可能仍在上一帧的 command buffer 里，销毁前等设备空闲
+                device.waitIdle();
+                device.destroyPipeline(m_displayPipeline);
+            }
+
+            m_displayPipeline = created.value;
+            m_displayDescriptorsDirty = true;
+            logInfo("Compute 显示管线创建完成：全屏三角形 + 采样 storage image（%s）",
+                    m_displayDescription.c_str());
+            return true;
+        }
+        catch (const std::exception& error)
+        {
+            logError("Compute 显示管线创建异常：%s", error.what());
+            return false;
+        }
+    }
+
+    void PreviewPanel::destroyDisplayPipeline()
+    {
+        if (m_gpu == nullptr || !m_gpu->device())
+        {
+            m_displayPipeline = nullptr;
+            m_displayLayout = nullptr;
+            m_displayPool = nullptr;
+            m_displaySet = nullptr;
+            m_displaySetLayout = nullptr;
+            return;
+        }
+
+        const vk::Device device = m_gpu->device();
+
+        if (m_displayPipeline)
+        {
+            // 显示管线可能仍被上一帧还在飞的 command buffer 占用，销毁前等设备空闲
+            device.waitIdle();
+            device.destroyPipeline(m_displayPipeline);
+            m_displayPipeline = nullptr;
+        }
+        if (m_displayLayout)
+        {
+            device.destroyPipelineLayout(m_displayLayout);
+            m_displayLayout = nullptr;
+        }
+        if (m_displayPool)
+        {
+            device.destroyDescriptorPool(m_displayPool);
+            m_displayPool = nullptr;
+            m_displaySet = nullptr;
+        }
+        if (m_displaySetLayout)
+        {
+            device.destroyDescriptorSetLayout(m_displaySetLayout);
+            m_displaySetLayout = nullptr;
+        }
+
+        m_displayedView = nullptr;
+        m_displayDescriptorsDirty = true;
+    }
+
+    void PreviewPanel::setDisplayShaders(std::vector<std::uint32_t> vertexCode,
+                                         std::vector<std::uint32_t> fragmentCode,
+                                         const std::string& description)
+    {
+        m_displayVertexCode = std::move(vertexCode);
+        m_displayFragmentCode = std::move(fragmentCode);
+        m_displayDescription = description;
+        m_displayDirty = true;
+    }
+
+    void PreviewPanel::setImageFilterShader(std::vector<std::uint32_t> code)
+    {
+        m_imageFilter.setShader(std::move(code));
+    }
+
+    void PreviewPanel::setComputeExample(ComputeExample example)
+    {
+        if (m_computeExample == example)
+        {
+            return;
+        }
+
+        // 切回来时允许重新打一次「不可用」的提示，方便反复实验
+        m_loggedComputeFallback = false;
+        m_computeExample = example;
+        m_displayDirty = true;
+        m_computeSeconds = 0.0f;
+
+        if (example == ComputeExample::None)
+        {
+            logInfo("已退出 Compute 模式，预览区恢复 PBR 渲染");
+        }
+        else if (example == ComputeExample::ImageFilter)
+        {
+            logInfo("已切换到 Compute 模式：图像处理（灰度 / Sobel 边缘 / 高斯模糊，当前 %s），"
+                    "输入 albedo，%u 字节 push_constant 传 mode / sigma",
+                    m_imageFilter.modeName(), 32u);
+        }
+        else if (example == ComputeExample::Particles)
+        {
+            logInfo("已切换到 Compute 模式：粒子火焰（%u 个粒子，发射器 (%.2f, %.2f)，"
+                    "上浮速度 %.2f，寿命 %.2f 秒），compute 更新 SSBO + 点精灵加法混合",
+                    m_particles.particleCount(),
+                    static_cast<double>(m_particles.settings().emitterX),
+                    static_cast<double>(m_particles.settings().emitterY),
+                    static_cast<double>(m_particles.settings().riseSpeed),
+                    static_cast<double>(m_particles.settings().lifeSpan));
+        }
+        else
+        {
+            logInfo("已切换到 Compute 模式：流体模拟（512x512 网格，鼠标左键拖动注入染料与速度）");
+        }
+    }
+
+    bool PreviewPanel::writeDisplayDescriptor()
+    {
+        // 流体示例的采样源是染料图（RGBA32F，每帧 compute 末尾转 SHADER_READ_ONLY），
+        // 其余示例采样图像处理的输出图；两者共用同一条 display 管线与 set。
+        vk::ImageView view = nullptr;
+
+        if (m_computeExample == ComputeExample::Fluid)
+        {
+            view = m_fluid.dyeView();
+        }
+        else
+        {
+            view = m_imageFilter.outputView();
+        }
+
+        return writeDisplayDescriptorFor(view);
+    }
+
+    bool PreviewPanel::writeDisplayDescriptorFor(vk::ImageView view)
+    {
+        if (m_gpu == nullptr || !m_displaySet || !m_textureSampler)
+        {
+            return false;
+        }
+
+        if (!view)
+        {
+            return false;
+        }
+
+        if (!m_displayDescriptorsDirty && m_displayedView == view)
+        {
+            return true;
+        }
+
+        const vk::DescriptorImageInfo imageInfo{
+            m_textureSampler,
+            view,
+            vk::ImageLayout::eShaderReadOnlyOptimal
+        };
+
+        const vk::WriteDescriptorSet write{
+            m_displaySet, 0, 0, 1, vk::DescriptorType::eCombinedImageSampler, &imageInfo
+        };
+
+        // 这个 set 可能仍被上一帧还在飞的 command buffer 引用着，直接写会触发
+        // VUID-vkUpdateDescriptorSets-None-03047；脏更新只发生在切换示例 / 重建时，频率极低，
+        // 因此用一次设备空闲换取干净的校验输出。
+        m_gpu->device().waitIdle();
+        m_gpu->device().updateDescriptorSets(1, &write, 0, nullptr);
+        m_displayedView = view;
+        m_displayDescriptorsDirty = false;
+        return true;
+    }
+
+    void PreviewPanel::recordImageFilter(vk::CommandBuffer commandBuffer, const PanelRect& region, float deltaSeconds)
+    {
+        // compute 已由 recordCompute() 在 renderPass 之外跑完，这里只把结果采样上屏
+        drawFullscreen(commandBuffer, region);
+    }
+
+    void PreviewPanel::drawFullscreen(vk::CommandBuffer commandBuffer, const PanelRect& region)
+    {
+        if (!m_displayPipeline || !m_displayLayout || region.empty())
+        {
+            return;
+        }
+
+        if (!writeDisplayDescriptor())
+        {
+            return;
+        }
+
+        const vk::Viewport viewport{ static_cast<float>(region.x),
+                                     static_cast<float>(region.y),
+                                     static_cast<float>(region.width),
+                                     static_cast<float>(region.height),
+                                     0.0f,
+                                     1.0f };
+        const vk::Rect2D scissor{ { region.x, region.y },
+                                  { static_cast<std::uint32_t>(region.width),
+                                    static_cast<std::uint32_t>(region.height) } };
+
+        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, m_displayPipeline);
+        commandBuffer.setViewport(0, viewport);
+        commandBuffer.setScissor(0, scissor);
+
+        if (m_displaySet)
+        {
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+                                             m_displayLayout,
+                                             0,
+                                             1,
+                                             &m_displaySet,
+                                             0,
+                                             nullptr);
+        }
+
+        // 三个顶点：全屏三角形
+        commandBuffer.draw(3, 1, 0, 0);
+    }
+
+    void PreviewPanel::recordFluid(vk::CommandBuffer commandBuffer, const PanelRect& region, float deltaSeconds)
+    {
+        // compute（含注入、advect、Jacobi 迭代）已由 recordCompute() 在 renderPass 外跑完，
+        // 染料图末尾已是 SHADER_READ_ONLY_OPTIMAL，这里直接采样显示
+        m_displayDescriptorsDirty = true;
+        drawFullscreen(commandBuffer, region);
+    }
+
+    void PreviewPanel::setFluidPointer(float normalizedX, float normalizedY, bool pressed,
+                                       float deltaX, float deltaY)
+    {
+        const float clampedX = std::clamp(normalizedX, 0.0f, 1.0f);
+        const float clampedY = std::clamp(normalizedY, 0.0f, 1.0f);
+
+        m_fluidPointerX = clampedX;
+        m_fluidPointerY = clampedY;
+
+        m_fluidSplat.active = pressed;
+        m_fluidSplat.x = clampedX;
+        m_fluidSplat.y = clampedY;
+        m_fluidSplat.deltaX = deltaX;
+        m_fluidSplat.deltaY = -deltaY; // 屏幕 y 向下，速度场 y 向上
+        m_fluidSplat.radius = 0.055f;
+        m_fluidSplat.velocityScale = 1.35f;
+    }
+
+    void PreviewPanel::setFluidShader(std::vector<std::uint32_t> code)
+    {
+        if (!m_fluid.gpuReady())
+        {
+            return;
+        }
+
+        if (m_fluid.setShader(std::move(code)))
+        {
+            m_displayDescriptorsDirty = true;
+            logInfo("Compute 流体着色器已加载：%s", m_fluid.description().c_str());
+        }
+        else
+        {
+            logError("Compute 流体着色器热更新失败，继续使用旧管线");
+        }
+    }
+
+void PreviewPanel::setParticleShaders(std::vector<std::uint32_t> computeCode,
+                                          std::vector<std::uint32_t> vertexCode,
+                                          std::vector<std::uint32_t> fragmentCode)
+    {
+        // compute 侧：保存新 SPIR-V 并立刻重建 compute pipeline；
+        // 失败时 setComputeShader 保留旧管线，只是这一帧的画面不变。
+        m_particles.setComputeShader(std::move(computeCode));
+
+        // graphics 侧：SPIR-V 变了必须把旧 pipeline 作废，
+        // 否则热更新"日志说成功、画面没变"。
+        m_particles.setGraphicsShaders(std::move(vertexCode), std::move(fragmentCode));
+    }
+
+    void PreviewPanel::recordParticles(vk::CommandBuffer commandBuffer,
+                                       const PanelRect& region,
+                                       float deltaSeconds)
+    {
+        // compute 已由 recordCompute() 在 renderPass 外跑完，这里只画点精灵
+        m_particles.recordDraw(commandBuffer,
+                               static_cast<std::int32_t>(region.x),
+                               static_cast<std::int32_t>(region.y),
+                               static_cast<std::uint32_t>(region.width),
+                               static_cast<std::uint32_t>(region.height));
+    }
+
+    void PreviewPanel::recordCompute(vk::CommandBuffer commandBuffer, float deltaSeconds)
+    {
+        if (m_computeExample == ComputeExample::None)
+        {
+            return;
+        }
+
+        m_computeSeconds += deltaSeconds;
+
+        if (m_computeExample == ComputeExample::Particles && m_particles.computeReady())
+        {
+            m_particles.recordCompute(commandBuffer, deltaSeconds, m_computeSeconds);
+            return;
+        }
+
+        if (m_computeExample == ComputeExample::Fluid && m_fluid.pipelineReady())
+        {
+            // 注入：左键按下才把速度 / 染料写进去；颜色按时间循环，便于肉眼看出「在动」
+            ComputeFluid::SplatInput splat = m_fluidSplat;
+            splat.y = 1.0f - splat.y; // 窗口坐标 y 向下，uv 里 y 向上
+
+            const float hue = std::fmod(m_fluid.seconds() * 0.25f, 1.0f);
+            ComputeFluid::hueToRgb(hue, splat.color);
+
+            m_fluid.setSplat(splat);
+            m_fluid.record(commandBuffer, deltaSeconds);
+            m_displayDescriptorsDirty = true;
+            return;
+        }
+
+        if (m_computeExample == ComputeExample::ImageFilter && m_imageFilter.pipelineReady() &&
+            m_textureResourcesReady && m_textures[0].loaded)
+        {
+            // 资源创建同样不能在 renderPass 内做：输出图带着 layout 首转换，必须在外面
+            m_imageFilter.ensureOutput(m_textures[0].width, m_textures[0].height);
+
+            const GpuTexture& source = m_textures[0];
+
+            // compute 侧：dispatch 前转 GENERAL，dispatch 后转 SHADER_READ_ONLY
+            m_imageFilter.record(commandBuffer,
+                                 source.view ? source.view : m_textures[0].view,
+                                 m_textureSampler,
+                                 vk::ImageLayout::eShaderReadOnlyOptimal);
+        }
     }
 
 } // namespace vk::engine

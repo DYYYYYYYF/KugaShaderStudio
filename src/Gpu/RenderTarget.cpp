@@ -505,6 +505,13 @@ namespace vk::engine
 
     bool RenderTarget::renderFrame(const RecordCallback& recordCallback, const vk::ClearValue& clearValue)
     {
+        return renderFrame(RecordCallback{}, recordCallback, clearValue);
+    }
+
+    bool RenderTarget::renderFrame(const RecordCallback& preRecordCallback,
+                                   const RecordCallback& recordCallback,
+                                   const vk::ClearValue& clearValue)
+    {
         if (m_gpu == nullptr || !m_swapchain || m_frames.empty())
         {
             return false;
@@ -569,6 +576,12 @@ namespace vk::engine
             .setFramebuffer(m_framebuffers[imageIndex])
             .setRenderArea(vk::Rect2D{ { 0, 0 }, m_extent })
             .setClearValues(clearValues);
+
+        // dispatch 只能在 renderPass 外录制，先给调用方一次机会
+        if (preRecordCallback)
+        {
+            preRecordCallback(frame.commandBuffer, m_extent);
+        }
 
         frame.commandBuffer.beginRenderPass(renderPassInfo, vk::SubpassContents::eInline);
 

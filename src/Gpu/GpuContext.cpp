@@ -1,26 +1,216 @@
-#include "Gpu/GpuContext.hpp"
+﻿#include "Gpu/GpuContext.hpp"
 
 #include "Core/Log.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace vk::engine
 {
     namespace
     {
+        constexpr const char* kValidationLayerName = "VK_LAYER_KHRONOS_validation";
+        constexpr const char* kValidationEnvName = "KUGA_VALIDATION";
+
         const std::vector<const char*>& requiredDeviceExtensions()
         {
             static const std::vector<const char*> extensions{ VK_KHR_SWAPCHAIN_EXTENSION_NAME };
             return extensions;
+        }
+
+        // 校验层默认开启（验收要求「无 VUID 报错」）；把 KUGA_VALIDATION 设为 0 / off / false 可关闭。
+        bool validationRequestedByEnv()
+        {
+            char buffer[16] = {};
+            const DWORD length = ::GetEnvironmentVariableA(kValidationEnvName, buffer, sizeof(buffer));
+            if (length == 0 || length >= sizeof(buffer))
+            {
+                return true;
+            }
+
+            const std::string value(buffer, buffer + length);
+            return value != "0" && value != "off" && value != "OFF" && value != "false";
+        }
+
+        bool hasInstanceLayer(const char* layerName)
+        {
+            std::vector<vk::LayerProperties> layers;
+            try
+            {
+                layers = vk::enumerateInstanceLayerProperties();
+            }
+            catch (const vk::SystemError&)
+            {
+                return false;
+            }
+
+            for (const vk::LayerProperties& layer : layers)
+            {
+                if (layer.layerName != nullptr && std::strcmp(layer.layerName, layerName) == 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool hasInstanceExtension(const char* extensionName)
+        {
+            std::vector<vk::ExtensionProperties> extensions;
+            try
+            {
+                extensions = vk::enumerateInstanceExtensionProperties();
+            }
+            catch (const vk::SystemError&)
+            {
+                return false;
+            }
+
+            for (const vk::ExtensionProperties& extension : extensions)
+            {
+                if (extension.extensionName != nullptr && std::strcmp(extension.extensionName, extensionName) == 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::mutex g_validationMutex;
+        std::set<std::uint32_t> g_seenValidationIds;
+
+        const char* severityText(vk::DebugUtilsMessageSeverityFlagBitsEXT severity)
+        {
+            if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eError)
+            {
+                return "ERROR";
+            }
+            if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning)
+            {
+                return "WARN";
+            }
+            return "INFO";
+        }
+
+        // 同一 messageId 只打印一次：校验层在每帧 dispatch / barrier 出错时会产生同 ID 的洪水日志。
+        VKAPI_ATTR vk::Bool32 VKAPI_CALL onDebugMessage(
+            vk::DebugUtilsMessageSeverityFlagBitsEXT severity,
+            vk::DebugUtilsMessageTypeFlagsEXT,
+            const vk::DebugUtilsMessengerCallbackDataEXT* callbackData,
+            void*)
+        {
+            if (callbackData == nullptr || callbackData->pMessage == nullptr)
+            {
+                return VK_FALSE;
+            }
+
+            if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose)
+            {
+                return VK_FALSE;
+            }
+
+            const std::uint32_t messageId = callbackData->messageIdNumber;
+            {
+                std::lock_guard<std::mutex> guard(g_validationMutex);
+                if (!g_seenValidationIds.insert(messageId).second)
+                {
+                    return VK_FALSE;
+                }
+            }
+
+            const char* name = callbackData->pMessageIdName != nullptr ? callbackData->pMessageIdName : "(unknown)";
+            const std::uint32_t repeats = callbackData->messageIdNumber;
+
+            if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eError)
+            {
+                logError("VUID %s（id=%u）%s", name, repeats, callbackData->pMessage);
+            }
+            else if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning)
+            {
+                logWarning("VUID %s（id=%u）%s", name, repeats, callbackData->pMessage);
+            }
+            else
+            {
+                logInfo("校验层 %s：%s（id=%u，同一 ID 后续重复不再打印）", severityText(severity), name, repeats);
+            }
+
+            return VK_FALSE;
+        }
+
+        vk::DebugUtilsMessengerCreateInfoEXT debugMessengerCreateInfo()
+        {
+            vk::DebugUtilsMessengerCreateInfoEXT info;
+            info.setMessageSeverity(vk::DebugUtilsMessageSeverityFlagBitsEXT::eError
+                                    | vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning)
+                .setMessageType(vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral
+                                | vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation
+                                | vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance);
+
+            // 回调形参是 vk:: 枚举，而 PFN 用的是 C 枚举，签名等价但编译器不做隐式转换，这里显式转一次。
+            info.setPfnUserCallback(reinterpret_cast<PFN_vkDebugUtilsMessengerCallbackEXT>(&onDebugMessage));
+            return info;
         }
     }
 
     GpuContext::~GpuContext()
     {
         destroy();
+    }
+
+    void GpuContext::setupValidation(std::vector<const char*>& extensionNames,
+                                     std::vector<const char*>& layerNames) const
+    {
+        m_validationEnabled = false;
+
+        if (!validationRequestedByEnv())
+        {
+            logInfo("校验层已关闭：环境变量 %s=0（默认开启）", kValidationEnvName);
+            return;
+        }
+
+        if (!hasInstanceLayer(kValidationLayerName))
+        {
+            logWarning("校验层不可用：未找到 %s（VulkanSDK 的 Bin 与 layers 需要能搜到），本次运行不做校验",
+                       kValidationLayerName);
+            return;
+        }
+
+        if (!hasInstanceExtension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
+        {
+            logWarning("校验层不可用：驱动未提供 %s", VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            return;
+        }
+
+        layerNames.push_back(kValidationLayerName);
+
+        if (std::find(extensionNames.begin(), extensionNames.end(), VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == extensionNames.end())
+        {
+            extensionNames.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        }
+
+        m_validationEnabled = true;
+    }
+
+    void GpuContext::createDebugMessenger()
+    {
+        if (!m_validationEnabled || !m_instance)
+        {
+            return;
+        }
+
+        const vk::DebugUtilsMessengerCreateInfoEXT info = debugMessengerCreateInfo();
+
+        // vkCreateDebugUtilsMessengerEXT 是本层扩展函数，loader 不导出，必须经 vkGetInstanceProcAddr 动态取。
+        const vk::DispatchLoaderDynamic dynamicDispatcher(m_instance, ::vkGetInstanceProcAddr);
+        m_debugMessenger = m_instance.createDebugUtilsMessengerEXT(info, nullptr, dynamicDispatcher);
+
+        logInfo("校验层已启用：%s（%s=0 可关闭，同一 VUID 只打印一次）",
+                kValidationLayerName, kValidationEnvName);
     }
 
     void GpuContext::createInstance(const std::vector<const char*>& requiredExtensions)
@@ -33,10 +223,21 @@ namespace vk::engine
             .setApiVersion(VK_API_VERSION_1_2);
 
         std::vector<const char*> extensionNames(requiredExtensions.begin(), requiredExtensions.end());
+        std::vector<const char*> layerNames;
+        setupValidation(extensionNames, layerNames);
+
+        // 创建期就挂上 messenger：instance 创建/销毁这一段的校验消息也能收到。
+        vk::DebugUtilsMessengerCreateInfoEXT messengerCreateInfo = debugMessengerCreateInfo();
 
         vk::InstanceCreateInfo createInfo;
         createInfo.setPApplicationInfo(&applicationInfo)
-            .setPEnabledExtensionNames(extensionNames);
+            .setPEnabledExtensionNames(extensionNames)
+            .setPEnabledLayerNames(layerNames);
+
+        if (m_validationEnabled)
+        {
+            createInfo.setPNext(&messengerCreateInfo);
+        }
 
         try
         {
@@ -48,7 +249,10 @@ namespace vk::engine
             throw;
         }
 
-        logInfo("vk::Instance 创建完成（Vulkan 实例 API 1.2）");
+        createDebugMessenger();
+
+        logInfo("vk::Instance 创建完成（Vulkan 实例 API 1.2，校验层 %s）",
+                m_validationEnabled ? "开启" : "关闭");
     }
 
     vk::SurfaceKHR GpuContext::createSurface(HWND nativeWindow) const
@@ -167,6 +371,26 @@ namespace vk::engine
         deviceCreateInfo.setQueueCreateInfos(queueCreateInfos)
             .setPEnabledExtensionNames(deviceExtensions);
 
+        // base.geom.glsl 走几何着色器：特性必须在创建设备时显式请求，
+        // 否则校验层报 VUID-VkPipelineShaderStageCreateInfo-stage-00704 + pCode-08740。
+        vk::PhysicalDeviceFeatures availableFeatures;
+        if (m_physicalDevice)
+        {
+            availableFeatures = m_physicalDevice.getFeatures();
+        }
+
+        vk::PhysicalDeviceFeatures enabledFeatures{};
+        m_geometryShaderSupported = availableFeatures.geometryShader == VK_TRUE;
+        if (m_geometryShaderSupported)
+        {
+            enabledFeatures.geometryShader = VK_TRUE;
+        }
+        else
+        {
+            logWarning("物理设备不支持几何着色器，预览跳过 base.geom 阶段");
+        }
+        deviceCreateInfo.pEnabledFeatures = &enabledFeatures;
+
         try
         {
             m_device = m_physicalDevice.createDevice(deviceCreateInfo);
@@ -231,6 +455,14 @@ namespace vk::engine
 
         if (m_instance)
         {
+            // 附属资源必须在 instance 之前销毁，否则校验层会报 VUID-vkDestroyInstance-pNext
+            if (m_debugMessenger)
+            {
+                const vk::DispatchLoaderDynamic dynamicDispatcher(m_instance, ::vkGetInstanceProcAddr);
+                m_instance.destroyDebugUtilsMessengerEXT(m_debugMessenger, nullptr, dynamicDispatcher);
+                m_debugMessenger = nullptr;
+            }
+
             m_instance.destroy();
             m_instance = nullptr;
         }
