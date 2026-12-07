@@ -43,6 +43,9 @@ set(KUGA_ENGINE_SOURCES
     src/Gpu/ShaderWatcher.cpp
     src/Render/TextureImage.cpp
     src/Gpu/VmaImplementation.cpp
+    src/Compute/ComputeImageFilter.cpp
+    src/Compute/ComputeParticles.cpp
+    src/Compute/ComputeFluid.cpp
     src/Shell/Win32Window.cpp
     src/Shell/PreviewPanel.cpp
     src/Shell/EditorView.cpp
@@ -75,6 +78,9 @@ set(KUGA_ENGINE_HEADERS
     src/Gpu/RenderTarget.hpp
     src/Gpu/ShaderCompiler.hpp
     src/Gpu/ShaderWatcher.hpp
+    src/Compute/ComputeImageFilter.hpp
+    src/Compute/ComputeParticles.hpp
+    src/Compute/ComputeFluid.hpp
     src/Shell/Win32Window.hpp
     src/Shell/PreviewPanel.hpp
     src/Shell/EditorView.hpp
